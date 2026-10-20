@@ -256,6 +256,81 @@
 
     #api-key-input:focus { border-color: var(--blue-d); }
 
+    /* ── Packages widget ─────────────────────────────── */
+    .pkg-add {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+
+    .pkg-add input {
+      background: var(--bg-hard);
+      border: 1px solid var(--bg2);
+      border-radius: 4px;
+      color: var(--fg);
+      font-family: monospace;
+      font-size: 0.78rem;
+      padding: 6px 9px;
+      outline: none;
+      min-width: 0;
+    }
+
+    #pkg-number { flex: 2 1 0; }
+    #pkg-label  { flex: 1 1 0; }
+    .pkg-add input:focus { border-color: var(--blue-d); }
+
+    #pkg-add {
+      border: 1px solid var(--bg2);
+      color: var(--fg2);
+      flex: 0 0 auto;
+    }
+
+    #pkg-add:hover { border-color: var(--blue-d); }
+
+    .pkg-row {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      padding: 7px 0;
+      border-bottom: 1px solid var(--bg1);
+    }
+
+    .pkg-row:last-child { border-bottom: none; }
+
+    .pkg-main  { flex: 1; min-width: 0; }
+    .pkg-label { font-size: 0.84rem; color: var(--fg1); }
+
+    .pkg-num {
+      font-family: monospace;
+      font-size: 0.72rem;
+      color: var(--fg4);
+      text-decoration: none;
+      margin-left: 6px;
+    }
+
+    .pkg-num:hover { color: var(--blue); text-decoration: underline; }
+
+    .pkg-status {
+      font-size: 0.76rem;
+      margin-top: 3px;
+    }
+
+    .pkg-detail {
+      font-size: 0.7rem;
+      color: var(--fg4);
+      margin-top: 2px;
+    }
+
+    .pkg-del { color: var(--fg4); flex: 0 0 auto; }
+    .pkg-del:hover { color: var(--red); }
+
+    .pkg-hint {
+      font-size: 0.7rem;
+      color: var(--fg4);
+      margin-top: 3px;
+      font-style: italic;
+    }
+
     /* ── Weather widget ──────────────────────────────── */
     .weather-body {
       display: flex;
@@ -657,6 +732,20 @@
       </select>
     </div>
     <div id="weather-content"><p class="placeholder">Loading…</p></div>
+  </div>
+
+  <!-- 1a. Packages -->
+  <div class="widget" id="packages-widget">
+    <div class="heatmap-header">
+      <span class="widget-title">Packages</span>
+      <button class="btn-icon" id="packages-refresh" title="Refresh">↺</button>
+    </div>
+    <div class="pkg-add">
+      <input id="pkg-number" type="text" placeholder="Tracking number" autocomplete="off" />
+      <input id="pkg-label" type="text" placeholder="Label (optional)" autocomplete="off" />
+      <button class="btn-icon" id="pkg-add">Add</button>
+    </div>
+    <div id="packages-content"><p class="placeholder">Loading…</p></div>
   </div>
 
   <!-- 1b. World Clocks -->
@@ -1243,6 +1332,118 @@ const ClockWidget = {
   },
 };
 
+// ── Packages ──────────────────────────────────────────────────────────
+function escHtml(str) {
+  return String(str).replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+const PackagesWidget = {
+  async init() {
+    document.getElementById('pkg-add').addEventListener('click', () => this.add());
+    document.getElementById('pkg-number').addEventListener('keydown', e => {
+      if (e.key === 'Enter') this.add();
+    });
+    document.getElementById('pkg-label').addEventListener('keydown', e => {
+      if (e.key === 'Enter') this.add();
+    });
+    document.getElementById('packages-refresh').addEventListener('click', () => this.syncAndRefresh());
+    document.getElementById('packages-content').addEventListener('click', e => {
+      const btn = e.target.closest('.pkg-del');
+      if (btn) this.remove(btn.dataset.id);
+    });
+    await this.refresh();
+  },
+
+  _headers() {
+    const key = apiKey();
+    return { 'Content-Type': 'application/json', ...(key ? { 'X-API-Key': key } : {}) };
+  },
+
+  async refresh() {
+    this.render(await apiFetch('/api/packages'));
+  },
+
+  async syncAndRefresh() {
+    const res  = await fetch('/api/packages/refresh', { method: 'POST', headers: this._headers() });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    this.render(data);
+  },
+
+  async add() {
+    const numEl = document.getElementById('pkg-number');
+    const labEl = document.getElementById('pkg-label');
+    if (!numEl.value.trim()) return;
+
+    const res = await fetch('/api/packages', {
+      method:  'POST',
+      headers: this._headers(),
+      body:    JSON.stringify({ tracking_number: numEl.value, label: labEl.value }),
+    });
+    const data = await res.json();
+    if (data.error) {
+      document.getElementById('packages-content')
+        .insertAdjacentHTML('afterbegin', `<p class="error-msg">${escHtml(data.error)}</p>`);
+      return;
+    }
+    numEl.value = '';
+    labEl.value = '';
+    this.render(data);
+  },
+
+  async remove(id) {
+    const res  = await fetch(`/api/packages/${id}`, { method: 'DELETE', headers: this._headers() });
+    const data = await res.json();
+    if (!data.error) this.render(data);
+  },
+
+  statusColor(status) {
+    const s = (status || '').toLowerCase();
+    if (s.includes('delivered'))                              return 'var(--green)';
+    if (s.includes('alert') || s.includes('exception')
+        || s.includes('return') || s.includes('failed'))      return 'var(--red)';
+    if (s.includes('transit') || s.includes('out for')
+        || s.includes('accept') || s.includes('moving'))      return 'var(--blue)';
+    return 'var(--fg4)';
+  },
+
+  render(data) {
+    const el = document.getElementById('packages-content');
+    if (data.error) {
+      el.innerHTML = `<p class="error-msg">${escHtml(data.error)}</p>`;
+      return;
+    }
+    if (!data.packages.length) {
+      el.innerHTML = '<p class="placeholder">No packages tracked.</p>';
+      return;
+    }
+
+    el.innerHTML = data.packages.map(p => {
+      const url  = `https://tools.usps.com/go/TrackConfirmAction?tLabels=${encodeURIComponent(p.tracking_number)}`;
+      const line = data.live
+        ? `<div class="pkg-status" style="color:${this.statusColor(p.status)}">${escHtml(p.status || 'Not checked yet')}</div>`
+        : '<div class="pkg-hint">Set USPS_CLIENT_ID / USPS_CLIENT_SECRET in .env for live status.</div>';
+      const detail = data.live && (p.status_detail || p.expected_delivery)
+        ? `<div class="pkg-detail">${escHtml([p.status_detail, p.expected_delivery && 'Expected ' + p.expected_delivery]
+            .filter(Boolean).join(' · '))}</div>`
+        : '';
+      return `
+      <div class="pkg-row">
+        <div class="pkg-main">
+          <div>
+            <span class="pkg-label">${escHtml(p.label || 'Package')}</span>
+            <a class="pkg-num" href="${url}" target="_blank" rel="noopener">${escHtml(p.tracking_number)}</a>
+          </div>
+          ${line}
+          ${detail}
+        </div>
+        <button class="btn-icon pkg-del" data-id="${p.id}" title="Remove">×</button>
+      </div>`;
+    }).join('');
+  },
+};
+
 // ── Sync button ───────────────────────────────────────────────────────
 document.getElementById('sync-btn').addEventListener('click', async () => {
   const btn    = document.getElementById('sync-btn');
@@ -1264,8 +1465,9 @@ document.getElementById('sync-btn').addEventListener('click', async () => {
     });
 
   const podcastDone = PodcastWidget.syncAndRefresh();
+  const packagesDone = PackagesWidget.syncAndRefresh();
 
-  const errors = (await Promise.allSettled([ankiDone, podcastDone]))
+  const errors = (await Promise.allSettled([ankiDone, podcastDone, packagesDone]))
     .filter(r => r.status === 'rejected')
     .map(r => r.reason?.message || 'Error');
 
@@ -1718,7 +1920,7 @@ const ClaudeCodeWidget = {
 };
 
 // ── Widget registry ───────────────────────────────────────────────────
-const WIDGETS = [WeatherWidget, ClockWidget, TodayWidget, ChineseTotalWidget, PodcastWidget, AnkiWidget, ClaudeCodeWidget];
+const WIDGETS = [WeatherWidget, PackagesWidget, ClockWidget, TodayWidget, ChineseTotalWidget, PodcastWidget, AnkiWidget, ClaudeCodeWidget];
 
 Promise.all(WIDGETS.map(w => w.init()));
 </script>

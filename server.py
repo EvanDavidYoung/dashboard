@@ -56,6 +56,10 @@ WEATHER_DEFAULT   = os.environ.get("WEATHER_LOCATION", "New York")
 OVERCAST_DB   = os.environ.get("OVERCAST_DB",   "overcast.db")
 OVERCAST_AUTH = os.environ.get("OVERCAST_AUTH", "auth.json")
 OVERCAST_CLI  = os.environ.get("OVERCAST_CLI",  "overcast-to-sqlite")
+DASHBOARD_DB       = os.environ.get("DASHBOARD_DB", "dashboard.db")
+USPS_CLIENT_ID     = os.environ.get("USPS_CLIENT_ID", "")
+USPS_CLIENT_SECRET = os.environ.get("USPS_CLIENT_SECRET", "")
+USPS_CACHE_TTL     = int(os.environ.get("USPS_CACHE_TTL", "900"))
 
 CHINESE_PODCASTS = [
     "Dashu Mandarin Podcast",
@@ -439,6 +443,245 @@ def podcast_sync():
         "stdout": result.stdout,
         "stderr": result.stderr,
     }), (200 if result.returncode == 0 else 500)
+
+
+# ── Package tracking ─────────────────────────────────────────────────────────
+#
+# dashboard.db is app-owned. It is deliberately *not* overcast.db: that file is
+# rebuilt by the external overcast-to-sqlite CLI, which could clobber our rows.
+
+USPS_OAUTH_URL = "https://apis.usps.com/oauth2/v3/token"
+USPS_TRACK_URL = "https://apis.usps.com/tracking/v3/tracking"
+
+PACKAGE_FIELDS = (
+    "id", "tracking_number", "label", "carrier", "added_at",
+    "status", "status_detail", "expected_delivery", "last_event_at", "checked_at",
+)
+
+
+def _dashboard_con():
+    con = sqlite3.connect(DASHBOARD_DB)
+    con.row_factory = sqlite3.Row
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS packages (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            tracking_number   TEXT NOT NULL UNIQUE,
+            label             TEXT NOT NULL DEFAULT '',
+            carrier           TEXT NOT NULL DEFAULT 'usps',
+            added_at          TEXT NOT NULL,
+            status            TEXT,
+            status_detail     TEXT,
+            expected_delivery TEXT,
+            last_event_at     TEXT,
+            checked_at        TEXT
+        )
+    """)
+    con.commit()
+    return con
+
+
+def usps_configured():
+    return bool(USPS_CLIENT_ID and USPS_CLIENT_SECRET)
+
+
+_usps_token_cache = {"value": None, "expires_at": 0.0}
+
+
+def _usps_token():
+    """client_credentials bearer, cached until 60s before it expires.
+
+    Returns None when credentials are unset — the single switch that makes the
+    whole feature degrade to stored-number-plus-link.
+    """
+    if not usps_configured():
+        return None
+    if _usps_token_cache["value"] and time.time() < _usps_token_cache["expires_at"]:
+        return _usps_token_cache["value"]
+    resp = requests.post(USPS_OAUTH_URL, json={
+        "client_id":     USPS_CLIENT_ID,
+        "client_secret": USPS_CLIENT_SECRET,
+        "grant_type":    "client_credentials",
+    }, timeout=15)
+    resp.raise_for_status()
+    body = resp.json()
+    _usps_token_cache["value"] = body["access_token"]
+    _usps_token_cache["expires_at"] = time.time() + int(body.get("expires_in", 3600)) - 60
+    return _usps_token_cache["value"]
+
+
+def _pick(obj, *names):
+    """First non-empty value among `names`. The v3 tracking schema lives behind
+    the USPS developer portal, so key names are matched permissively."""
+    for n in names:
+        val = obj.get(n)
+        if val not in (None, "", []):
+            return val
+    return None
+
+
+_usps_raw_logged = False
+
+
+def _usps_track(number):
+    """Fetch one tracking number. Returns a normalized dict, or None if USPS
+    credentials are not configured."""
+    global _usps_raw_logged
+    token = _usps_token()
+    if not token:
+        return None
+    resp = requests.get(
+        f"{USPS_TRACK_URL}/{number}",
+        params={"expand": "DETAIL"},
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    body = resp.json()
+    if not _usps_raw_logged:
+        # One-time dump so the field mapping below can be pinned to reality.
+        print("[usps] raw tracking payload:", json.dumps(body)[:4000], flush=True)
+        _usps_raw_logged = True
+
+    events = _pick(body, "trackingEvents", "trackingEvent", "eventSummaries") or []
+    if isinstance(events, dict):
+        events = [events]
+    latest = events[0] if events else {}
+
+    detail_bits = [
+        _pick(latest, "eventType", "eventDescription", "event"),
+        ", ".join(str(b) for b in (
+            _pick(latest, "eventCity", "city"),
+            _pick(latest, "eventState", "state"),
+        ) if b),
+    ]
+    return {
+        "status": _pick(body, "statusCategory", "status", "statusSummary") or "Unknown",
+        "status_detail": " — ".join(b for b in detail_bits if b)
+                         or _pick(body, "statusSummary") or "",
+        "expected_delivery": _pick(
+            body, "expectedDeliveryTimeStamp", "expectedDeliveryDate", "predictedDeliveryDate"
+        ) or "",
+        "last_event_at": _pick(latest, "eventTimestamp", "eventTime", "timestamp") or "",
+    }
+
+
+def _is_delivered(status):
+    return bool(status) and "delivered" in status.lower()
+
+
+def _refresh_package(con, row, force=False):
+    """Update one row from the carrier. No-ops (returning False) when USPS is
+    unconfigured, when the cached status is fresh, or when it is already
+    terminal. Carrier errors are recorded on the row, never raised."""
+    if not usps_configured():
+        return False
+    if not force:
+        if _is_delivered(row["status"]):
+            return False
+        if row["checked_at"]:
+            try:
+                age = time.time() - datetime.fromisoformat(row["checked_at"]).timestamp()
+                if age < USPS_CACHE_TTL:
+                    return False
+            except ValueError:
+                pass
+
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        info = _usps_track(row["tracking_number"])
+    except Exception as e:
+        con.execute(
+            "UPDATE packages SET status = ?, status_detail = ?, checked_at = ? WHERE id = ?",
+            ("Lookup failed", str(e), now, row["id"]),
+        )
+        con.commit()
+        return True
+    if info is None:
+        return False
+    con.execute("""
+        UPDATE packages
+           SET status = ?, status_detail = ?, expected_delivery = ?,
+               last_event_at = ?, checked_at = ?
+         WHERE id = ?
+    """, (info["status"], info["status_detail"], info["expected_delivery"],
+          info["last_event_at"], now, row["id"]))
+    con.commit()
+    return True
+
+
+def _packages_payload(con):
+    rows = con.execute(
+        "SELECT * FROM packages ORDER BY added_at DESC"
+    ).fetchall()
+    return {
+        "packages": [{k: r[k] for k in PACKAGE_FIELDS} for r in rows],
+        "live": usps_configured(),
+    }
+
+
+@app.route("/api/packages")
+def api_packages():
+    con = _dashboard_con()
+    try:
+        for row in con.execute("SELECT * FROM packages").fetchall():
+            _refresh_package(con, row)
+        return jsonify(_packages_payload(con))
+    finally:
+        con.close()
+
+
+@app.route("/api/packages", methods=["POST"])
+@require_api_key
+def api_packages_add():
+    body   = request.get_json(silent=True) or {}
+    number = re.sub(r"[\s-]", "", str(body.get("tracking_number", ""))).upper()
+    label  = str(body.get("label", "")).strip()[:60]
+    if not re.fullmatch(r"[A-Z0-9]{10,35}", number):
+        return jsonify({"error": "Tracking number must be 10–35 letters/digits"}), 400
+
+    con = _dashboard_con()
+    try:
+        try:
+            cur = con.execute(
+                "INSERT INTO packages (tracking_number, label, carrier, added_at)"
+                " VALUES (?, ?, 'usps', ?)",
+                (number, label, datetime.now(timezone.utc).isoformat()),
+            )
+            con.commit()
+        except sqlite3.IntegrityError:
+            return jsonify({"error": "Already tracking that number"}), 409
+        row = con.execute("SELECT * FROM packages WHERE id = ?", (cur.lastrowid,)).fetchone()
+        _refresh_package(con, row, force=True)  # so the new card is not blank
+        return jsonify(_packages_payload(con)), 201
+    finally:
+        con.close()
+
+
+@app.route("/api/packages/<int:pkg_id>", methods=["DELETE"])
+@require_api_key
+def api_packages_delete(pkg_id):
+    con = _dashboard_con()
+    try:
+        cur = con.execute("DELETE FROM packages WHERE id = ?", (pkg_id,))
+        con.commit()
+        if cur.rowcount == 0:
+            return jsonify({"error": "No such package"}), 404
+        return jsonify(_packages_payload(con))
+    finally:
+        con.close()
+
+
+@app.route("/api/packages/refresh", methods=["POST"])
+@require_api_key
+def api_packages_refresh():
+    con = _dashboard_con()
+    try:
+        for row in con.execute("SELECT * FROM packages").fetchall():
+            if not _is_delivered(row["status"]):
+                _refresh_package(con, row, force=True)
+        return jsonify(_packages_payload(con))
+    finally:
+        con.close()
 
 
 SLACKDUMP_GH_REPO = os.environ.get("SLACKDUMP_GH_REPO", "EvanDavidYoung/slackdump-pipeline")

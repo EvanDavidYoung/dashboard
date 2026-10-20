@@ -16,6 +16,9 @@ Env vars:
 - `OVERCAST_DB` — path to overcast-to-sqlite database (default: `overcast.db`)
 - `OVERCAST_AUTH` — path to overcast-to-sqlite auth cookie file (default: `auth.json`)
 - `OVERCAST_CLI` — overcast-to-sqlite binary name/path (default: `overcast-to-sqlite`)
+- `DASHBOARD_DB` — app-owned SQLite file for package tracking (default: `dashboard.db`)
+- `USPS_CLIENT_ID` / `USPS_CLIENT_SECRET` — USPS APIs consumer key/secret from developers.usps.com; when either is unset the Packages widget degrades to stored numbers + links, with no carrier calls
+- `USPS_CACHE_TTL` — seconds before a package's status is re-fetched from USPS (default: `900`)
 - `PORT` — server port (default: `5555`)
 - `CLAUDE_PROJECTS_DIR` — Claude Code transcript dir scanned for token usage (default: `~/.claude/projects`)
 - `CLAUDE_WINDOW_HOURS` — rolling usage-window length in hours (default: `5`)
@@ -44,6 +47,10 @@ The `VLLM_*` group is read from `.env` *before* the ambient shell (`env_file_fir
 | `GET /api/weather` | Proxies `wttr.in/{WEATHER_LOCATION}?format=j1`; no external API key needed |
 | `GET /api/podcasts?year=Y` | Per-show totals (all-time) + daily listening heatmap for the year |
 | `POST /api/podcasts/sync` | Shells out to `overcast-to-sqlite save`; pulls fresh data from Overcast; `require_api_key` |
+| `GET /api/packages` | Lists tracked packages, opportunistically refreshing stale non-delivered ones; returns `live` = whether USPS credentials are configured |
+| `POST /api/packages` | Adds a tracking number (`{tracking_number, label}`); normalizes and validates it, `409` on duplicate; `require_api_key` |
+| `DELETE /api/packages/<id>` | Removes a tracked package; `require_api_key` |
+| `POST /api/packages/refresh` | Force-refreshes all non-delivered packages; `require_api_key` |
 | `GET /api/usage/claude-code` | Reconstructs the current rolling token-usage window from `~/.claude/projects/**/*.jsonl` and returns totals + per-model breakdown; unauthenticated |
 
 All AnkiConnect calls go through `anki_request(action, **params)`, which POSTs to `http://localhost:8765` using the AnkiConnect v6 JSON protocol. Responses are flat lists: `[reviewTime_ms, cardId, usn, ease, ivl, lastIvl, factor, time_ms, type]` — key indices are `[0]` ts, `[3]` ease, `[5]` lastIvl, `[7]` time_ms, `[8]` type.
@@ -55,6 +62,27 @@ All AnkiConnect calls go through `anki_request(action, **params)`, which POSTs t
 Reads from `overcast.db` (produced by `overcast-to-sqlite`). Episode durations are not stored in the Overcast export, so they are fetched from RSS XML on first load and cached permanently in a `episode_durations` table (`enclosureUrl PK, duration_seconds`). The gap query (`NOT EXISTS`) ensures each feed's RSS is only fetched when it has uncached played/in-progress episodes — subsequent requests are pure SQL.
 
 Daily heatmap values use `DATE(e.userUpdatedDate)` for day assignment. Totals per day are capped at 86400s (24h) to prevent bulk "mark as played" sync events from inflating a single day.
+
+### Package tracking (`/api/packages`)
+
+Stored in **`dashboard.db`**, a separate app-owned SQLite file — deliberately *not*
+`overcast.db`, which the external `overcast-to-sqlite` CLI rebuilds and could clobber.
+`_dashboard_con()` creates the `packages` table on every connect, mirroring
+`_ensure_duration_cache()`. Both files are already covered by the `*.db` gitignore rule.
+
+Status comes from the official USPS APIs: `POST /oauth2/v3/token`
+(`client_credentials`, bearer cached until 60s before expiry) then
+`GET /tracking/v3/tracking/{number}`. **Scraping `tools.usps.com` server-side does not
+work** — it returns `403` behind a bot wall — so the API is the only live-status path.
+
+`_refresh_package()` skips the network when credentials are unset, when `checked_at` is
+newer than `USPS_CACHE_TTL`, or when the status is already `Delivered` (unless forced),
+so a dashboard reload never re-hits USPS. Carrier failures are written to the row as
+status `Lookup failed` rather than raised, so one bad number can't break the list.
+
+The v3 response schema is behind the USPS developer portal, so `_usps_track()` matches
+keys permissively via `_pick()` and prints the raw payload once per process
+(`[usps] raw tracking payload:`) — use that dump to pin the mapping if a field reads wrong.
 
 ## Frontend (`templates/index.html`)
 
@@ -68,6 +96,7 @@ Self-contained SPA — vanilla JS, no framework, Gruvbox dark color scheme via C
 - `ChineseTotalWidget` — fetches `/api/total-time` + `/api/podcasts` in parallel; shows combined hours with Anki/listening breakdown
 - `PodcastWidget` — fetches `/api/podcasts?year=Y`; renders daily listening heatmap (orange/yellow) + per-show bar chart; year nav + ↺ button in header. The ↺ button calls `syncAndRefresh()`: hits `POST /api/podcasts/sync` first, then refreshes both `PodcastWidget` and `ChineseTotalWidget` in parallel.
 - `AnkiWidget` — fetches `/api/stats` for heatmap + `/api/total-time`; year nav only re-calls `refresh()` which updates the heatmap only
+- `PackagesWidget` — fetches `/api/packages`; renders saved tracking numbers with status, an add row (number + optional label), and a ↺ button. Its `syncAndRefresh()` (`POST /api/packages/refresh`) also runs from the header sync button. When the payload's `live` is false (no USPS credentials), each row shows a hint instead of a status line — the numbers and their links out to `tools.usps.com` still work.
 - `ClaudeCodeWidget` — fetches `/api/usage/claude-code`; renders current-window token total, an optional progress bar (only when `CLAUDE_WINDOW_TOKEN_LIMIT > 0`), a reset countdown, and per-category/per-model chips. Lives in the Usage tab.
 
 **Tabs**: A `.tab-bar` of `.tab-btn[data-tab=…]` toggles `.tab-pane#tab-<name>`. Tabs: `main` (the dashboard widgets), `tools` (button-only actions: Slack Backup, Obsidian Publish — these are wired via direct `addEventListener`, NOT in the `WIDGETS` array), and `usage` (`ClaudeCodeWidget` + a static link card to `modal.com/settings/usage`, since Modal exposes no API for remaining credits). The Claude Code window/limit are *reconstructed/approximate* — transcripts don't store Anthropic's real reset time or token cap.
