@@ -19,6 +19,7 @@ Env vars:
 - `DASHBOARD_DB` — app-owned SQLite file for package tracking (default: `dashboard.db`)
 - `USPS_CLIENT_ID` / `USPS_CLIENT_SECRET` — USPS APIs consumer key/secret from developers.usps.com; when either is unset the Packages widget degrades to stored numbers + links, with no carrier calls
 - `USPS_CACHE_TTL` — seconds before a package's status is re-fetched from USPS (default: `900`)
+- `ANKI_BUSY_TIMEOUT` — seconds `anki_request()` keeps retrying while AnkiConnect reports a sync/import/profile switch in progress ("Collection lifecycle operation is active.") before giving up (default: `45`)
 - `PORT` — server port (default: `5555`)
 - `CLAUDE_PROJECTS_DIR` — Claude Code transcript dir scanned for token usage (default: `~/.claude/projects`)
 - `CLAUDE_WINDOW_HOURS` — rolling usage-window length in hours (default: `5`)

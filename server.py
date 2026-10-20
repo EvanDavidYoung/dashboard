@@ -50,6 +50,10 @@ def env_file_first(name, default=""):
 app = Flask(__name__)
 
 ANKI_CONNECT_URL = "http://localhost:8765"
+# AnkiConnect refuses collection calls while Anki syncs, imports or switches
+# profile; wait that out instead of surfacing the error to the dashboard.
+ANKI_BUSY_TIMEOUT  = float(os.environ.get("ANKI_BUSY_TIMEOUT", "45"))
+ANKI_BUSY_INTERVAL = 1.0
 API_KEY = os.environ.get("REFRESH_API_KEY", "")
 WEATHER_LOCATIONS = {"ny": "New York", "sf": "San Francisco", "taipei": "Taipei"}
 WEATHER_DEFAULT   = os.environ.get("WEATHER_LOCATION", "New York")
@@ -78,12 +82,19 @@ CHINESE_PODCASTS = [
 
 def anki_request(action, **params):
     payload = {"action": action, "version": 6, "params": params}
-    resp = requests.post(ANKI_CONNECT_URL, json=payload, timeout=30)
-    resp.raise_for_status()
-    body = resp.json()
-    if body.get("error"):
-        raise RuntimeError(body["error"])
-    return body["result"]
+    deadline = time.monotonic() + ANKI_BUSY_TIMEOUT
+    while True:
+        resp = requests.post(ANKI_CONNECT_URL, json=payload, timeout=30)
+        resp.raise_for_status()
+        body = resp.json()
+        err = body.get("error")
+        if not err:
+            return body["result"]
+        # "Collection lifecycle operation is active." / "A collection operation is active."
+        if "operation is active" in str(err) and time.monotonic() < deadline:
+            time.sleep(ANKI_BUSY_INTERVAL)
+            continue
+        raise RuntimeError(err)
 
 
 def _expand_decks(deck_param):
