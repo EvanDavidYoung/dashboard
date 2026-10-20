@@ -895,7 +895,8 @@
 
 // ── Shared state ─────────────────────────────────────────────────────
 const state = {
-  deck: 'Mandarin HSK 1000-5000',
+  // Comma-separated; each name also pulls in its subdecks (see _expand_decks in server.py)
+  deck: 'LifeLongLearning::Mandarin HSK 1000-5000,LifeLongLearning::Evan Chinese Vocab',
   year: new Date().getFullYear(),
   podcastYear: new Date().getFullYear(),
   podcastPage: 0,

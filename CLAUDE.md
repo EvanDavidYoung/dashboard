@@ -41,9 +41,9 @@ The `VLLM_*` group is read from `.env` *before* the ambient shell (`env_file_fir
 | `GET /health` | Pings AnkiConnect, unauthenticated |
 | `POST /sync` | Triggers AnkiWeb sync via AnkiConnect; `require_api_key` decorator |
 | `GET /api/decks` | Returns sorted deck names from `deckNames` AnkiConnect action |
-| `GET /api/stats?deck=X&year=Y` | Heatmap only — daily review counts for the year |
-| `GET /api/today?deck=X` | Today's session stats, always anchored to current-day midnight UTC |
-| `GET /api/total-time?deck=X` | All-time total hours (fetches all reviews with `startID=0`) |
+| `GET /api/stats?deck=X&year=Y` | Heatmap only — daily review counts for the year; `deck` accepts a comma-separated list and includes subdecks |
+| `GET /api/today?deck=X` | Today's session stats, always anchored to current-day midnight UTC; same `deck` handling |
+| `GET /api/total-time?deck=X` | All-time total hours (fetches all reviews with `startID=0`); same `deck` handling |
 | `GET /api/weather` | Proxies `wttr.in/{WEATHER_LOCATION}?format=j1`; no external API key needed |
 | `GET /api/podcasts?year=Y` | Per-show totals (all-time) + daily listening heatmap for the year |
 | `POST /api/podcasts/sync` | Shells out to `overcast-to-sqlite save`; pulls fresh data from Overcast; `require_api_key` |
@@ -56,6 +56,23 @@ The `VLLM_*` group is read from `.env` *before* the ambient shell (`env_file_fir
 All AnkiConnect calls go through `anki_request(action, **params)`, which POSTs to `http://localhost:8765` using the AnkiConnect v6 JSON protocol. Responses are flat lists: `[reviewTime_ms, cardId, usn, ease, ivl, lastIvl, factor, time_ms, type]` — key indices are `[0]` ts, `[3]` ease, `[5]` lastIvl, `[7]` time_ms, `[8]` type.
 
 `/api/stats` and `/api/today` are intentionally separate so year navigation in the heatmap never resets the today's stats display.
+
+### The `deck` parameter
+
+`/api/stats`, `/api/today` and `/api/total-time` all take `deck` and route it through
+`_expand_decks()`, which does two things AnkiConnect will not:
+
+- **Subdecks are included.** `cardReviews` matches one deck name *exactly* — unlike Anki's
+  own `deck:X` search it does not recurse — so `LifeLongLearning::Evan Chinese Vocab` alone
+  returns only ~1.7k of its ~9k reviews; the rest live in its subdecks.
+- **Multiple decks, comma-separated.** No deck name currently contains a comma; that's the
+  separator. Rows are concatenated with no dedupe, which is safe because a card lives in
+  exactly one deck.
+
+A name that doesn't exist in `deckNames` yields `404 no such deck` instead of a silent
+zero — decks get moved and renamed, and a reorg previously blanked every Anki widget with
+no visible error. The dashboard's deck list lives in one place, `state.deck` in
+`templates/index.html`; `DEMO_DECK` in `server.py` mirrors it for the static snapshot.
 
 ### Podcast data (`/api/podcasts`)
 

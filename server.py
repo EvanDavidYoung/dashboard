@@ -86,6 +86,47 @@ def anki_request(action, **params):
     return body["result"]
 
 
+def _expand_decks(deck_param):
+    """Turns a `deck` query param into the concrete deck names to pull reviews from.
+
+    Two expansions, because AnkiConnect's `cardReviews` matches one deck name
+    *exactly* — unlike Anki's own `deck:X` search it does not recurse:
+      - comma-separated names are all included (no current deck name has a comma)
+      - each name pulls in its subdecks (`Name::*`) as well
+
+    Names that no longer exist are dropped, so a deck that was moved or renamed
+    fails loudly (empty list -> 404) instead of silently reporting zero reviews.
+    """
+    requested = [d.strip() for d in deck_param.split(",") if d.strip()]
+    if not requested:
+        return []
+    known = anki_request("deckNames")
+    out = []
+    for name in requested:
+        for k in known:
+            if (k == name or k.startswith(name + "::")) and k not in out:
+                out.append(k)
+    return out
+
+
+def _deck_reviews(deck_param, start_id):
+    """Raw review rows across every deck `deck_param` expands to.
+
+    Each card lives in exactly one deck, so concatenating is safe — no dedupe needed.
+    """
+    decks = _expand_decks(deck_param)
+    if not decks:
+        return None
+    raw = []
+    for d in decks:
+        raw.extend(anki_request("cardReviews", deck=d, startID=start_id) or [])
+    return raw
+
+
+def _unknown_deck_response(deck):
+    return jsonify({"error": f"no such deck: {deck}"}), 404
+
+
 def require_api_key(f):
     @functools.wraps(f)
     def wrapper(*args, **kwargs):
@@ -158,9 +199,11 @@ def api_stats():
     end_id   = int(datetime(year + 1, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
 
     try:
-        raw = anki_request("cardReviews", deck=deck, startID=start_id)
+        raw = _deck_reviews(deck, start_id)
     except (requests.exceptions.ConnectionError, RuntimeError) as e:
         return _anki_error_response(e)
+    if raw is None:
+        return _unknown_deck_response(deck)
 
     heatmap = defaultdict(int)
     for r in raw:
@@ -207,9 +250,11 @@ def api_today():
     start_id      = int(today_midnight.timestamp() * 1000)
 
     try:
-        raw = anki_request("cardReviews", deck=deck, startID=start_id)
+        raw = _deck_reviews(deck, start_id)
     except (requests.exceptions.ConnectionError, RuntimeError) as e:
         return _anki_error_response(e)
+    if raw is None:
+        return _unknown_deck_response(deck)
 
     reviews = [
         {"ease": r[3], "last_ivl": r[5], "time_ms": r[7], "type": r[8]}
@@ -224,9 +269,11 @@ def api_total_time():
     if not deck:
         return jsonify({"error": "deck parameter required"}), 400
     try:
-        raw = anki_request("cardReviews", deck=deck, startID=0)
+        raw = _deck_reviews(deck, 0)
     except (requests.exceptions.ConnectionError, RuntimeError) as e:
         return _anki_error_response(e)
+    if raw is None:
+        return _unknown_deck_response(deck)
     total_hours = sum(r[7] for r in raw) / 3_600_000
     return jsonify({"total_hours": round(total_hours, 1), "deck": deck})
 
@@ -968,7 +1015,7 @@ def claude_code_usage():
 # captured data (and fake the POST actions), and deploys that copy to
 # Cloudflare Pages via wrangler.
 
-DEMO_DECK        = "Mandarin HSK 1000-5000"
+DEMO_DECK        = "LifeLongLearning::Mandarin HSK 1000-5000,LifeLongLearning::Evan Chinese Vocab"
 SNAPSHOT_DIR     = os.environ.get("SNAPSHOT_DIR", "demo")
 CF_PAGES_PROJECT = os.environ.get("CF_PAGES_PROJECT", "dashboard-demo")
 # Production branch the custom domain (dashboard.evanyoung.dev) serves, and the
