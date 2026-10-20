@@ -54,6 +54,8 @@ ANKI_CONNECT_URL = "http://localhost:8765"
 # profile; wait that out instead of surfacing the error to the dashboard.
 ANKI_BUSY_TIMEOUT  = float(os.environ.get("ANKI_BUSY_TIMEOUT", "45"))
 ANKI_BUSY_INTERVAL = 1.0
+# A sync can hit a full-sync prompt in Anki that waits on the user, so give it longer.
+ANKI_SYNC_TIMEOUT  = float(os.environ.get("ANKI_SYNC_TIMEOUT", "120"))
 API_KEY = os.environ.get("REFRESH_API_KEY", "")
 WEATHER_LOCATIONS = {"ny": "New York", "sf": "San Francisco", "taipei": "Taipei"}
 WEATHER_DEFAULT   = os.environ.get("WEATHER_LOCATION", "New York")
@@ -95,6 +97,47 @@ def anki_request(action, **params):
             time.sleep(ANKI_BUSY_INTERVAL)
             continue
         raise RuntimeError(err)
+
+
+def _anki_rpc(method, **params):
+    """Calls AnkiConnect's JSON-RPC endpoint (`/api/v1`), which the legacy protocol lacks
+    any way to wait on long-running operations through."""
+    payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    resp = requests.post(ANKI_CONNECT_URL + "/api/v1", json=payload, timeout=30)
+    resp.raise_for_status()
+    body = resp.json()
+    if body.get("error"):
+        raise RuntimeError(body["error"].get("message", body["error"]))
+    return body["result"]
+
+
+def anki_sync():
+    """Runs an AnkiWeb sync and blocks until it finishes.
+
+    The legacy `sync` action now only *queues* the sync and returns at once, so
+    reads issued right after it raced the sync and got pre-sync data. Instead,
+    submit `collection.sync` and poll its operation until it settles.
+    """
+    deadline = time.monotonic() + ANKI_SYNC_TIMEOUT
+    while True:
+        try:
+            op = _anki_rpc("collection.sync")
+            break
+        except RuntimeError as e:
+            # Another sync / profile switch already running — wait for it to clear.
+            if "active" in str(e) and time.monotonic() < deadline:
+                time.sleep(ANKI_BUSY_INTERVAL)
+                continue
+            raise
+    while True:
+        rec = _anki_rpc("operations.get", operationId=op["operationId"])
+        if rec["state"] == "succeeded":
+            return rec.get("result")
+        if rec["state"] in ("failed", "cancelled"):
+            raise RuntimeError(f"sync {rec['state']}: {rec.get('error', {}).get('message', '')}".rstrip(": "))
+        if time.monotonic() >= deadline:
+            raise RuntimeError("sync still running after %ds" % ANKI_SYNC_TIMEOUT)
+        time.sleep(0.5)
 
 
 def _expand_decks(deck_param):
@@ -169,7 +212,7 @@ def test_page():
 @require_api_key
 def sync():
     try:
-        anki_request("sync")
+        anki_sync()
     except (requests.exceptions.ConnectionError, RuntimeError) as e:
         return _anki_error_response(e)
     return jsonify({"status": "ok"})

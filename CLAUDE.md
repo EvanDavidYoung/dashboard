@@ -20,6 +20,7 @@ Env vars:
 - `USPS_CLIENT_ID` / `USPS_CLIENT_SECRET` — USPS APIs consumer key/secret from developers.usps.com; when either is unset the Packages widget degrades to stored numbers + links, with no carrier calls
 - `USPS_CACHE_TTL` — seconds before a package's status is re-fetched from USPS (default: `900`)
 - `ANKI_BUSY_TIMEOUT` — seconds `anki_request()` keeps retrying while AnkiConnect reports a sync/import/profile switch in progress ("Collection lifecycle operation is active.") before giving up (default: `45`)
+- `ANKI_SYNC_TIMEOUT` — seconds `POST /sync` waits for the AnkiWeb sync to finish before returning an error (default: `120`)
 - `PORT` — server port (default: `5555`)
 - `CLAUDE_PROJECTS_DIR` — Claude Code transcript dir scanned for token usage (default: `~/.claude/projects`)
 - `CLAUDE_WINDOW_HOURS` — rolling usage-window length in hours (default: `5`)
@@ -40,7 +41,7 @@ The `VLLM_*` group is read from `.env` *before* the ambient shell (`env_file_fir
 |---|---|
 | `GET /` | Serves the dashboard SPA |
 | `GET /health` | Pings AnkiConnect, unauthenticated |
-| `POST /sync` | Triggers AnkiWeb sync via AnkiConnect; `require_api_key` decorator |
+| `POST /sync` | Runs an AnkiWeb sync via `anki_sync()` and returns only once it has finished; `require_api_key` decorator |
 | `GET /api/decks` | Returns sorted deck names from `deckNames` AnkiConnect action |
 | `GET /api/stats?deck=X&year=Y` | Heatmap only — daily review counts for the year; `deck` accepts a comma-separated list and includes subdecks |
 | `GET /api/today?deck=X` | Today's session stats, always anchored to current-day midnight UTC; same `deck` handling |
@@ -55,6 +56,10 @@ The `VLLM_*` group is read from `.env` *before* the ambient shell (`env_file_fir
 | `GET /api/usage/claude-code` | Reconstructs the current rolling token-usage window from `~/.claude/projects/**/*.jsonl` and returns totals + per-model breakdown; unauthenticated |
 
 All AnkiConnect calls go through `anki_request(action, **params)`, which POSTs to `http://localhost:8765` using the AnkiConnect v6 JSON protocol. Responses are flat lists: `[reviewTime_ms, cardId, usn, ease, ivl, lastIvl, factor, time_ms, type]` — key indices are `[0]` ts, `[3]` ease, `[5]` lastIvl, `[7]` time_ms, `[8]` type.
+
+The one exception is sync. The legacy `sync` action now only queues the sync and returns right away, so widgets refreshed after it read pre-sync data. `anki_sync()` uses AnkiConnect's JSON-RPC endpoint (`POST /api/v1`) instead: `collection.sync` returns an `operationId`, which it polls with `operations.get` until the state is `succeeded`/`failed`/`cancelled`.
+
+That AnkiConnect sync path never fires Anki's `sync_will_start`/`sync_did_finish` hooks, so add-ons that act after a sync (AnkiLock) do nothing on a dashboard sync. `anki_addon/ankiconnect_sync_hooks/` is a tiny Anki add-on that wraps AnkiConnect's `Gui.collection_sync` to fire them; it's installed by symlinking that folder into `~/Library/Application Support/Anki2/addons21/`. Check `~/Library/Application Support/AnkiLock/ankilock.log` for `Trigger: 'ankiweb_sync_finish'` after a dashboard sync to confirm it's working.
 
 `/api/stats` and `/api/today` are intentionally separate so year navigation in the heatmap never resets the today's stats display.
 
