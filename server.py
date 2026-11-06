@@ -26,6 +26,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import requests
 from dotenv import dotenv_values, load_dotenv
@@ -847,6 +848,148 @@ def obsidian_publish():
         "pr_url": pr_url,
         "output": output,
     }), (200 if ok else 500)
+
+
+# ── Start Anki and sync, with AnkiLock ───────────────────────────────────────
+# AnkiLock acts on the sync hooks that anki_addon/ankiconnect_sync_hooks fires, and
+# all it leaves behind is its log, so the log is how we know it really ran.
+ANKILOCK_LOG = Path(os.environ.get(
+    "ANKILOCK_LOG", "~/Library/Application Support/AnkiLock/ankilock.log")).expanduser()
+ANKILOCK_WAIT = float(os.environ.get("ANKILOCK_WAIT", "20"))
+ANKI_START_TIMEOUT = float(os.environ.get("ANKI_START_TIMEOUT", "90"))
+ANKI_START_INTERVAL = 1.0
+
+_ANKILOCK_DONE = "Sync completed successfully"
+_ANKILOCK_GOAL = re.compile(r"Goal verdict \| met=(True|False) done=(\d+) target=(\d+)")
+
+
+def _anki_answers():
+    try:
+        anki_request("version")
+    except requests.exceptions.ConnectionError:
+        return False
+    except RuntimeError:
+        pass  # Busy (it's mid-sync, say) is still running.
+    return True
+
+
+def ensure_anki():
+    """Opens Anki unless it's already running. Returns whether it had to."""
+    if _anki_answers():
+        return False
+    # -g: don't pull Anki in front of the dashboard.
+    subprocess.run(["open", "-g", "-a", "Anki"], check=True, capture_output=True, timeout=30)
+    deadline = time.monotonic() + ANKI_START_TIMEOUT
+    while time.monotonic() < deadline:
+        if _anki_answers():
+            return True
+        time.sleep(ANKI_START_INTERVAL)
+    raise RuntimeError(f"Anki did not answer within {ANKI_START_TIMEOUT:.0f}s of being opened")
+
+
+def _ankilock_log_size():
+    try:
+        return ANKILOCK_LOG.stat().st_size
+    except OSError:
+        return 0
+
+
+def ankilock_result(offset):
+    """What AnkiLock logged after `offset`, once it finishes; None if it never does."""
+    deadline = time.monotonic() + ANKILOCK_WAIT
+    while True:
+        try:
+            with open(ANKILOCK_LOG, "rb") as f:
+                f.seek(offset)
+                text = f.read().decode("utf-8", "replace")
+        except OSError:
+            text = ""
+        if _ANKILOCK_DONE in text:
+            goals = _ANKILOCK_GOAL.findall(text)
+            if not goals:
+                return {}
+            met, done, target = goals[-1]
+            return {"met": met == "True", "done": int(done), "target": int(target)}
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.25)
+
+
+@app.route("/api/anki/start-sync", methods=["POST"])
+@require_api_key
+def anki_start_sync():
+    try:
+        started = ensure_anki()
+        offset = _ankilock_log_size()
+        anki_sync()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        return jsonify({"ok": False, "error": f"Anki: {e}"}), 500
+
+    lock = ankilock_result(offset)
+    if lock is None:
+        return jsonify({
+            "ok": False, "started": started,
+            "error": f"AnkiWeb synced, but AnkiLock logged nothing within {ANKILOCK_WAIT:.0f}s. "
+                     f"Check {ANKILOCK_LOG}.",
+        }), 500
+
+    goal = f" Goal {lock['done']}/{lock['target']}." if lock else ""
+    return jsonify({
+        "ok": True, "started": started, "ankilock": lock,
+        "message": f"{'Opened Anki. ' if started else ''}Synced with AnkiLock.{goal}",
+    })
+
+
+# ── Garden: pull from Drive, start the servers ───────────────────────────────
+GARDEN_PIPELINE_DIR = os.environ.get(
+    "GARDEN_PIPELINE_DIR",
+    "/Users/evanyoung/Desktop/projects/SecondBrainObsidianSlackIntegration/slackdump-pipeline",
+)
+GARDEN_REFRESH_TIMEOUT = int(os.environ.get("GARDEN_REFRESH_TIMEOUT", "1800"))
+
+
+def _run_pipeline(*args, timeout):
+    uv = shutil.which("uv")
+    if not uv:
+        return jsonify({"ok": False, "error": "uv not found in PATH"}), 500
+    # uv warns about an active venv that isn't the project's, and this is the dashboard's.
+    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+    try:
+        result = subprocess.run(
+            [uv, "run", "--quiet", "pipeline", *args],
+            cwd=GARDEN_PIPELINE_DIR, env=env,
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return jsonify({"ok": False, "error": f"Timed out after {timeout}s"}), 504
+    except OSError as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+    output = "\n".join(filter(None, [result.stdout, result.stderr])).strip()
+    ok = result.returncode == 0
+    return jsonify({"ok": ok, "output": output}), (200 if ok else 500)
+
+
+@app.route("/api/garden/refresh", methods=["POST"])
+@require_api_key
+def garden_refresh():
+    data = request.args.get("data", "real")
+    if data not in ("real", "mock"):
+        return jsonify({"ok": False, "error": f"Unknown data: {data}"}), 400
+    flags = ["--mock"] if data == "mock" else []
+    return _run_pipeline("refresh", *flags, timeout=GARDEN_REFRESH_TIMEOUT)
+
+
+@app.route("/api/garden/restart", methods=["POST"])
+@require_api_key
+def garden_restart():
+    return _run_pipeline("restart", timeout=120)
+
+
+@app.route("/api/garden/stop", methods=["POST"])
+@require_api_key
+def garden_stop():
+    return _run_pipeline("stop", timeout=60)
 
 
 # ── vLLM warm-up ─────────────────────────────────────────────────────────────

@@ -53,6 +53,10 @@ The `VLLM_*` group is read from `.env` *before* the ambient shell (`env_file_fir
 | `POST /api/packages` | Adds a tracking number (`{tracking_number, label}`); normalizes and validates it, `409` on duplicate; `require_api_key` |
 | `DELETE /api/packages/<id>` | Removes a tracked package; `require_api_key` |
 | `POST /api/packages/refresh` | Force-refreshes all non-delivered packages; `require_api_key` |
+| `POST /api/anki/start-sync` | Opens Anki if AnkiConnect doesn't answer, syncs, then reads the new lines of AnkiLock's log for its result and goal; fails if AnkiLock logs nothing within `ANKILOCK_WAIT`; `require_api_key` |
+| `POST /api/garden/refresh?data=real\|mock` | Shells out to `uv run pipeline refresh` in `GARDEN_PIPELINE_DIR` (pull from Drive, start servers; `mock` adds `--mock`, which skips the pull) and returns its output; `require_api_key` |
+| `POST /api/garden/restart` | Shells out to `uv run pipeline restart` (restarts the sorter and canvas on the data they're using, no pull); `require_api_key` |
+| `POST /api/garden/stop` | Shells out to `uv run pipeline stop` (stops the sorter and canvas, not the dashboard); `require_api_key` |
 | `GET /api/usage/claude-code` | Reconstructs the current rolling token-usage window from `~/.claude/projects/**/*.jsonl` and returns totals + per-model breakdown; unauthenticated |
 
 All AnkiConnect calls go through `anki_request(action, **params)`, which POSTs to `http://localhost:8765` using the AnkiConnect v6 JSON protocol. Responses are flat lists: `[reviewTime_ms, cardId, usn, ease, ivl, lastIvl, factor, time_ms, type]` — key indices are `[0]` ts, `[3]` ease, `[5]` lastIvl, `[7]` time_ms, `[8]` type.

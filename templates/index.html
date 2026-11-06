@@ -160,6 +160,11 @@
     .tab-pane.active  { display: grid; gap: 12px; }
 
     /* ── Slack Backup / Obsidian Publish / vLLM widgets ─────── */
+    #garden-output,
+    #garden-mock-output,
+    #garden-restart-output,
+    #garden-stop-output,
+    #anki-start-output,
     #slackdump-output,
     #obsidian-output,
     #vllm-output,
@@ -178,10 +183,20 @@
       display: none;
     }
 
+    #garden-output.ok,
+    #garden-mock-output.ok,
+    #garden-restart-output.ok,
+    #garden-stop-output.ok,
+    #anki-start-output.ok,
     #slackdump-output.ok,
     #obsidian-output.ok,
     #vllm-output.ok,
     #snapshot-output.ok  { color: var(--green); }
+    #garden-output.err,
+    #garden-mock-output.err,
+    #garden-restart-output.err,
+    #garden-stop-output.err,
+    #anki-start-output.err,
     #slackdump-output.err,
     #obsidian-output.err,
     #vllm-output.err,
@@ -822,6 +837,50 @@
 
   <!-- Tab: Tools -->
   <div class="tab-pane" id="tab-tools">
+
+    <!-- Garden: pull from Drive + start servers -->
+    <div class="widget" id="garden-widget">
+      <div class="widget-title">Garden</div>
+      <p style="font-size:0.82rem; color:var(--fg2); margin-bottom:10px">
+        Open Real pulls the latest from Google Drive first; Open Mock uses the fictional mock backup. Either one starts the
+        <a href="http://127.0.0.1:8642" target="_blank" style="color:var(--blue)">sorter</a> and
+        <a href="http://localhost:5173" target="_blank" style="color:var(--blue)">canvas</a>,
+        switching data if needed. Reload open sorter and canvas tabs after a switch.
+      </p>
+      <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap">
+        <button class="btn" id="garden-btn">Open Real</button>
+        <span id="garden-status" style="font-size:0.8rem; color:var(--fg4)"></span>
+      </div>
+      <pre id="garden-output"></pre>
+      <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-top:10px">
+        <button class="btn" id="garden-mock-btn">Open Mock</button>
+        <span id="garden-mock-status" style="font-size:0.8rem; color:var(--fg4)"></span>
+      </div>
+      <pre id="garden-mock-output"></pre>
+      <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-top:10px">
+        <button class="btn" id="garden-restart-btn">Restart Sorter &amp; Canvas</button>
+        <span id="garden-restart-status" style="font-size:0.8rem; color:var(--fg4)"></span>
+      </div>
+      <pre id="garden-restart-output"></pre>
+      <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-top:10px">
+        <button class="btn" id="garden-stop-btn">Stop Sorter &amp; Canvas</button>
+        <span id="garden-stop-status" style="font-size:0.8rem; color:var(--fg4)"></span>
+      </div>
+      <pre id="garden-stop-output"></pre>
+    </div>
+
+    <!-- Anki: start + sync with AnkiLock -->
+    <div class="widget" id="anki-start-widget">
+      <div class="widget-title">Anki</div>
+      <p style="font-size:0.82rem; color:var(--fg2); margin-bottom:10px">
+        Opens Anki if it isn't running, then syncs flashcards and waits for AnkiLock.
+      </p>
+      <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap">
+        <button class="btn" id="anki-start-btn">Start &amp; Sync</button>
+        <span id="anki-start-status" style="font-size:0.8rem; color:var(--fg4)"></span>
+      </div>
+      <pre id="anki-start-output"></pre>
+    </div>
 
     <!-- Slack Backup -->
     <div class="widget" id="slackdump-widget">
@@ -1651,6 +1710,52 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.classList.add('active');
     document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
   });
+});
+
+// ── Garden + Anki start buttons ───────────────────────────────────────
+function startButton(name, url, label, onSuccess) {
+  const btn    = document.getElementById(`${name}-btn`);
+  const status = document.getElementById(`${name}-status`);
+  const output = document.getElementById(`${name}-output`);
+
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    btn.textContent = 'Running…';
+    status.textContent = '';
+    output.textContent = '';
+    output.className = '';
+    output.style.display = 'none';
+
+    let ok = false;
+    let message;
+    try {
+      const res  = await fetch(url, { method: 'POST', headers: { 'X-API-Key': apiKey() } });
+      const data = await res.json();
+      ok = !!data.ok;
+      message = data.message || data.error || (ok ? 'Done' : 'Failed');
+      if (data.output) {
+        output.textContent = data.output;
+        output.className = ok ? 'ok' : 'err';
+        output.style.display = 'block';
+      }
+    } catch (e) {
+      message = String(e);
+    }
+    btn.textContent = `${label} ${ok ? '✓' : '✗'}`;
+    status.textContent = message;
+    status.style.color = ok ? 'var(--green)' : 'var(--red)';
+    btn.disabled = false;
+    if (ok && onSuccess) onSuccess();
+  });
+}
+
+startButton('garden', '/api/garden/refresh', 'Open Real');
+startButton('garden-mock', '/api/garden/refresh?data=mock', 'Open Mock');
+startButton('garden-restart', '/api/garden/restart', 'Restart Sorter & Canvas');
+startButton('garden-stop', '/api/garden/stop', 'Stop Sorter & Canvas');
+startButton('anki-start', '/api/anki/start-sync', 'Start & Sync', () => {
+  TodayWidget.refresh();
+  AnkiWidget.refresh();
 });
 
 // ── Slack Backup widget ───────────────────────────────────────────────
