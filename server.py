@@ -1238,7 +1238,7 @@ DEMO_SHIM = """<script>
     const method = (opts.method || 'GET').toUpperCase();
     await nap(160 + Math.random() * 220);
 
-    if (method === 'POST') {
+    if (method !== 'GET') {
       if (path === '/api/slackdump/backup')
         return resp({ ok: true, stdout: 'Dispatched backup workflow → slackdump-pipeline (run #482)', stderr: '' });
       if (path === '/api/obsidian/publish')
@@ -1252,6 +1252,8 @@ DEMO_SHIM = """<script>
     if (path === '/api/total-time')  return resp(MOCK.total_time);
     if (path === '/api/stats')       return resp(MOCK.stats[q.get('year')] || { heatmap: {} });
     if (path === '/api/usage/claude-code') return resp(MOCK.usage);
+    if (path === '/api/packages')    return resp(MOCK.packages);
+    if (path === '/health')          return resp({ status: 'ok' });
     if (path === '/api/podcasts') {
       const y = q.get('year');
       if (!y) return resp(MOCK.podcasts_all);
@@ -1277,6 +1279,63 @@ DEMO_SHIM = """<script>
 """
 
 
+def _mock_anki(years):
+    """Plausible, deterministic Anki data for when AnkiConnect wasn't reachable at capture."""
+    import random
+    rng   = random.Random(1000)
+    today = datetime.now().date()
+    stats = {}
+    for y in years:
+        heatmap = {}
+        day = datetime(y, 1, 1).date()
+        while day.year == y and day <= today:
+            if rng.random() < 0.82:           # most days studied, some skipped
+                heatmap[day.isoformat()] = rng.randint(40, 260)
+            day += timedelta(days=1)
+        stats[str(y)] = {"heatmap": heatmap}
+    today_stats = {
+        "total_cards": 184, "total_time_min": 27.6, "s_per_card": 9.0,
+        "again_count": 19, "again_pct": 10.33,
+        "learn": 22, "review": 151, "relearn": 11, "filtered": 0,
+        "mature_correct": 97, "mature_total": 106, "mature_pct": 91.51,
+    }
+    return {"today": today_stats,
+            "total_time": {"total_hours": 412.8, "deck": DEMO_DECK},
+            "stats": stats}
+
+
+# Never the real dashboard.db rows: tracking numbers are private.
+DEMO_PACKAGES = {
+    "live": True,
+    "packages": [
+        {"id": 1, "tracking_number": "9400100000000000000001", "label": "Keyboard", "carrier": "USPS",
+         "added_at": None, "status": "Out for Delivery", "status_detail": "Arriving by 8:00pm",
+         "expected_delivery": None, "last_event_at": None, "checked_at": None},
+        {"id": 2, "tracking_number": "9400100000000000000002", "label": "Books", "carrier": "USPS",
+         "added_at": None, "status": "In Transit", "status_detail": "Departed USPS Regional Facility",
+         "expected_delivery": None, "last_event_at": None, "checked_at": None},
+        {"id": 3, "tracking_number": "9400100000000000000003", "label": "Tea", "carrier": "USPS",
+         "added_at": None, "status": "Delivered", "status_detail": "Delivered, In/At Mailbox",
+         "expected_delivery": None, "last_event_at": None, "checked_at": None},
+    ],
+}
+
+
+def _fill_demo_mocks(data, years):
+    """Swap any errored Anki capture for mock data, and always use fake packages."""
+    mock = _mock_anki(years)
+    for key in ("today", "total_time"):
+        if not isinstance(data.get(key), dict) or "error" in data[key]:
+            data[key] = mock[key]
+    stats = data.setdefault("stats", {})
+    for y in years:
+        cur = stats.get(str(y))
+        if not isinstance(cur, dict) or "error" in cur:
+            stats[str(y)] = mock["stats"][str(y)]
+    data["packages"] = DEMO_PACKAGES
+    return data
+
+
 def build_snapshot_html(overrides=None):
     """Render a self-contained demo copy of the dashboard from live endpoint data."""
     year  = datetime.now().year
@@ -1296,6 +1355,7 @@ def build_snapshot_html(overrides=None):
         "podcasts_all": g("/api/podcasts"),
         "usage":        g("/api/usage/claude-code"),
     }
+    _fill_demo_mocks(data, years)
     if overrides:
         data.update(overrides)
 
