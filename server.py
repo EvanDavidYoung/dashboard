@@ -204,6 +204,13 @@ def index():
     return render_template("index.html")
 
 
+@app.route("/favicon.ico")
+def favicon():
+    # Browsers request /favicon.ico on their own; the page links the SVG.
+    return send_from_directory(app.static_folder, "favicon.ico",
+                               mimetype="image/vnd.microsoft.icon")
+
+
 @app.route("/test")
 def test_page():
     return send_from_directory("test", "clock-glyphs.html")
@@ -1336,6 +1343,20 @@ def _fill_demo_mocks(data, years):
     return data
 
 
+SNAPSHOT_ICONS = ("favicon.svg", "apple-touch-icon.png", "favicon.ico")
+
+
+def copy_snapshot_assets(out_dir):
+    """Copy the favicon set next to the snapshot's index.html, at the same
+    /static/... paths the page links, plus /favicon.ico at the root."""
+    static_out = os.path.join(out_dir, "static")
+    os.makedirs(static_out, exist_ok=True)
+    for name in SNAPSHOT_ICONS:
+        shutil.copyfile(os.path.join(app.static_folder, name), os.path.join(static_out, name))
+    shutil.copyfile(os.path.join(app.static_folder, "favicon.ico"),
+                    os.path.join(out_dir, "favicon.ico"))
+
+
 def build_snapshot_html(overrides=None):
     """Render a self-contained demo copy of the dashboard from live endpoint data."""
     year  = datetime.now().year
@@ -1387,6 +1408,7 @@ def snapshot_publish():
     test_src = os.path.join(app.root_path, "test", "clock-glyphs.html")
     if os.path.exists(test_src):
         shutil.copyfile(test_src, os.path.join(out_dir, "test.html"))
+    copy_snapshot_assets(out_dir)
 
     # Always target the production branch so the custom domain reflects the deploy.
     cmd = ["npx", "--yes", "wrangler", "pages", "deploy", out_dir,
